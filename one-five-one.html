@@ -108,7 +108,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="evening.css">
 <script src="teach-tools.js?v=4"></script>
-<script src="sing-core.js?v=8"></script>
+<script src="sing-core.js?v=9"></script>
 </head>
 <body>
 <main>
@@ -466,21 +466,21 @@ async function ensureAudio() {
 }
 // Safari (and every browser on an iPhone, which all use its engine) clears a backlog
 // from opening the mic by running it 5% fast, which reads about 85¢ sharp, for up to
-// about 20 seconds (WebKit's AudioSampleDataConverter). So the first session after the
-// mic opens waits for that to pass. Measured on a real recording, 30/10/2026.
+// about 20 seconds (WebKit's AudioSampleDataConverter). Since 30/11/2026 SC.freshMic
+// (sing-core.js) swaps in a fresh mic track with an empty buffer once the opening
+// stall is over, so the wait below is now well under a second.
 let isWebKit = /Safari/.test(navigator.userAgent) && !/Chrome|Chromium|Edg/.test(navigator.userAgent);
-const MIC_SETTLE = 20000;
-let micOpenedAt = 0, settling = false, cancelSettle = false;
+let feed = null, settling = false, cancelSettle = false;
 function settleMic() {
   return new Promise(resolve => {
     const finish = ok => { settling = false; $('startBtn').textContent = 'Start session'; if (!ok) $('msg').textContent = 'Listening.'; resolve(ok); };
     const tick = () => {
       if (cancelSettle) { cancelSettle = false; return finish(false); }
-      const left = MIC_SETTLE - (performance.now() - micOpenedAt);
+      const left = feed && !feed.ready() ? 1 : 0;
       if (left <= 0) return finish(true);
-      $('startBtn').textContent = `Mic settling… ${Math.ceil(left / 1000)}s`;
-      $('msg').textContent = 'Safari can read about a semitone sharp just after the mic opens, so this gives it time. Tap again to cancel.';
-      setTimeout(tick, 250);
+      $('startBtn').textContent = 'Getting the mic ready…';
+      $('msg').textContent = '';
+      setTimeout(tick, 100);
     };
     settling = true; tick();
   });
@@ -494,11 +494,10 @@ async function ensureMic() {
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
-    const src = actx.createMediaStreamSource(stream);
     analyser = actx.createAnalyser(); analyser.fftSize = 4096;
-    src.connect(analyser);
+    feed = SC.freshMic(actx, stream, analyser);
     abuf = new Float32Array(analyser.fftSize);
-    micOn = true; micOpenedAt = performance.now();
+    micOn = true;
     $('tunerBtn').textContent = 'Mic off';
     $('msg').textContent = 'Listening.';
     return true;
@@ -508,8 +507,8 @@ async function ensureMic() {
   }
 }
 function micOff() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = null; micOn = false; live = { c: null, m: null };
+  if (feed) feed.stop();
+  feed = null; stream = null; micOn = false; live = { c: null, m: null };
   $('tunerBtn').textContent = 'Just the tuner';
   $('msg').textContent = 'Mic off.';
 }

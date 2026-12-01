@@ -6,7 +6,7 @@
      - sounds: real piano and guitar recordings (with their tuning checked on
        load), a sustained pad for drones, the old built-in tones as a fallback
      - chord voicings (real guitar shapes, a simple piano spread)
-     - microphone, Safari's settle wait, pitch detection
+     - microphone (with Safari's fresh-track fix), pitch detection
      - a "trainer": the live card (meter, trace), prompt by prompt scoring,
        the session summary and the History tab
 
@@ -427,26 +427,60 @@
   };
 
   // ---------- Microphone ----------
-  // Safari (and every iPhone browser) can run a newly opened mic about 5% fast for
-  // up to 20s, which reads nearly a semitone sharp. The first session waits it out.
-  const isWebKit = /Safari/.test(navigator.userAgent) && !/Chrome|Chromium|Edg/.test(navigator.userAgent);
-  const MIC_SETTLE = 20000;
-  let analyser = null, abuf = null, stream = null, micOpenedAt = 0;
+  // Safari (and every iPhone browser) feeds the mic into Web Audio through a
+  // 1-second buffer and plays any backlog 5% fast (about 85 cents sharp) until it
+  // has caught up. Opening the mic briefly stalls the audio while the mic keeps
+  // recording, so a backlog builds, which used to take about 20s to clear. A fresh
+  // copy of the mic track starts with an empty buffer, so once the stall is over
+  // (usually under a second) this swaps to one, and a watchdog does the same after
+  // any later stall. Same fix as the Guitar Tuner, which worked on a real iPhone
+  // (30/11/2026). Returns { ready(), stop() }; ready() is false until the swap.
+  function freshMic(ctx, stream, node, onSwap) {
+    const ua = navigator.userAgent;
+    const webkit = /Safari/.test(ua) && !/Chrome|Chromium|Edg|CriOS|FxiOS|Firefox/.test(ua) || /iP(hone|ad|od)/.test(ua);
+    let track = stream.getAudioTracks()[0], src = null, timer = 0, ready = !webkit;
+    let clockAt = 0, clockCtx = 0, stallAt = 0, freshAt = 0;
+    const opened = performance.now();
+    const connect = t => {
+      const s = ctx.createMediaStreamSource(new MediaStream([t]));
+      s.connect(node);
+      if (src) src.disconnect();
+      src = s;
+    };
+    const freshen = now => {
+      if (track.readyState !== 'live') return;
+      const t = track.clone();
+      connect(t); track.stop(); track = t; freshAt = now;
+      if (onSwap) onSwap();
+    };
+    connect(track);
+    // compare the audio clock with the wall clock: if the audio fell behind, it stalled
+    if (webkit) timer = setInterval(() => {
+      const now = performance.now(), ct = ctx.currentTime;
+      if (clockAt && (ctx.state !== 'running' || (now - clockAt) / 1000 - (ct - clockCtx) > 0.06)) stallAt = now;
+      clockAt = now; clockCtx = ct;
+      if (!ready) {
+        if ((now - opened >= 700 && now - Math.max(stallAt, opened) >= 500) || now - opened >= 4000) { ready = true; freshen(now); }
+      } else if (stallAt > freshAt && now - stallAt >= 300 && now - freshAt >= 2000) freshen(now);
+    }, 100);
+    return { ready: () => ready, stop() { clearInterval(timer); if (src) src.disconnect(); track.stop(); } };
+  }
+  SC.freshMic = freshMic;   // the older pages (notes, vowels, 1-5-1) use it too
+  let analyser = null, abuf = null, stream = null, feed = null;
   SC.micOn = () => !!stream;
   SC.openMic = async function () {
     await SC.audio();
     if (stream) return true;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser can\'t reach the microphone from here. Try Chrome or Safari.');
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
-    const src = actx.createMediaStreamSource(stream);
     analyser = actx.createAnalyser(); analyser.fftSize = 4096;
-    src.connect(analyser);
+    feed = freshMic(actx, stream, analyser, () => { hist3.length = 0; });
     abuf = new Float32Array(analyser.fftSize);
-    micOpenedAt = performance.now();
     return true;
   };
-  SC.closeMic = () => { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; };
-  SC.settleLeft = () => isWebKit && stream ? Math.max(0, MIC_SETTLE - (performance.now() - micOpenedAt)) : 0;
+  SC.closeMic = () => { if (feed) feed.stop(); feed = null; stream = null; };
+  // under a second on Safari while the fresh mic track is swapped in; 0 elsewhere
+  SC.settleLeft = () => feed && !feed.ready() ? 1000 : 0;
   const hist3 = [];
   // One reading: { rms, midi } with midi null when there's no clear pitch.
   SC.read = function (sensitivity) {
@@ -703,7 +737,7 @@
         $('msg').textContent = 'Couldn\'t use the microphone: ' + (e.message || e.name) + '. Allow it in the browser and try again.';
         return;
       }
-      // load the recordings while Safari's mic settles
+      // load the recordings while Safari's mic gets ready
       const need = cfg.sounds ? cfg.sounds(S, prompts) : [];
       $('msg').textContent = 'Loading the instrument recordings…';
       const loads = Promise.all(need.map(n => SC.prepare(n.kind, n.midis)));
@@ -723,16 +757,16 @@
     }
     function settle() {
       return new Promise(resolve => {
-        T.settling = true; $('skipBtn').hidden = false;
+        T.settling = true;   // under a second now, so no Skip button
         const done = ok => { T.settling = false; T.skip = false; $('skipBtn').hidden = true; $('startBtn').textContent = 'Start session'; if (!ok) $('msg').textContent = 'Cancelled.'; resolve(ok); };
         const tick = () => {
           if (T.skip) return done(true);
           if (T.cancel) { T.cancel = false; return done(false); }
           const left = SC.settleLeft();
           if (left <= 0) return done(true);
-          $('startBtn').textContent = `Mic settling… ${Math.ceil(left / 1000)}s`;
-          $('msg').textContent = 'Safari can read about a semitone sharp just after the mic opens, so this gives it time. Tap Start again to cancel, or Skip the wait to begin now.';
-          setTimeout(tick, 250);
+          $('startBtn').textContent = 'Getting the mic ready…';
+          $('msg').textContent = '';
+          setTimeout(tick, 100);
         };
         tick();
       });
