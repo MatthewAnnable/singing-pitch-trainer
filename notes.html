@@ -114,6 +114,7 @@
         <label>From <select id="lo"></select></label>
         <label>To <select id="hi"></select></label>
         <label>Go <select id="dir"><option value="up">up ↑</option><option value="down">down ↓</option></select></label>
+        <label>Steps <select id="steps"><option value="major">Major scale</option><option value="minor">Minor scale</option><option value="chromatic">Every semitone</option></select></label>
         <label>Sound <select id="sound"><option value="piano">Piano</option><option value="guitar">Guitar</option></select></label>
       </div>
       <div class="row">
@@ -122,6 +123,7 @@
         <label>Mic sensitivity <input type="range" id="gate" min="0" max="100"></label>
         <label>Note volume <input type="range" id="vol" min="100" max="150" step="5"></label>
       </div>
+      <p class="hint" id="stepsHint"></p>
       <p class="hint" id="phonesHint"></p>
       <div class="row" style="margin:0">
         <button class="primary big" id="startBtn">Start session</button>
@@ -210,7 +212,7 @@ function load() {
   let s = null;
   try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
   s = s && s.sessions ? s : { sessions: [] };
-  s.settings = Object.assign({ lo: 48, hi: 60, dir: 'up', sound: 'piano', anyOct: true, phones: false, gate: 60, vol: SC.VOL_DEFAULT }, s.settings || {});
+  s.settings = Object.assign({ lo: 48, hi: 60, dir: 'up', steps: 'major', sound: 'piano', anyOct: true, phones: false, gate: 60, vol: SC.VOL_DEFAULT }, s.settings || {});
   s.sessions.forEach(x => { x.done = true; });   // anything unfinished ended when the tab closed
   return s;
 }
@@ -225,18 +227,24 @@ const S = store.settings;
 for (const id of ['lo', 'hi']) for (let m = LOWEST; m <= HIGHEST; m++) $(id).add(new Option(noteName(m), m));
 if (SC.lab) { $('sound').add(new Option('Real piano (lab)', 'real-piano')); $('sound').add(new Option('Real guitar (lab)', 'real-guitar')); }
 else if (/^real-/.test(S.sound)) S.sound = 'piano';
-$('lo').value = S.lo; $('hi').value = S.hi; $('dir').value = S.dir; $('sound').value = S.sound;
+$('lo').value = S.lo; $('hi').value = S.hi; $('dir').value = S.dir; $('steps').value = S.steps; $('sound').value = S.sound;
 $('anyoct').checked = S.anyOct; $('phones').checked = S.phones; $('gate').value = S.gate; $('vol').value = S.vol; SC.setVolume(S.vol);
 function phonesHint() {
   $('phonesHint').textContent = S.phones
     ? 'Headphones: the note keeps sounding while you sing, and you\'re scored the whole time.'
     : 'Speakers: the note plays for a moment, then stops so the mic only hears you. Start singing when it stops.';
 }
-phonesHint();
-for (const id of ['lo', 'hi', 'dir', 'sound', 'anyoct', 'phones', 'gate', 'vol']) $(id).addEventListener('change', () => {
-  S.lo = +$('lo').value; S.hi = +$('hi').value; S.dir = $('dir').value; S.sound = $('sound').value;
+function stepsHint() {
+  const lo = Math.min(S.lo, S.hi);
+  $('stepsHint').textContent = S.steps === 'chromatic'
+    ? 'Every semitone: every note between From and To, one step at a time.'
+    : `${scaleName(S.steps, lo)}: one note at a time through the key, the way a tune moves. The scale is built on your lower note (${noteName(lo)}); set To an octave above it for the full scale.`;
+}
+phonesHint(); stepsHint();
+for (const id of ['lo', 'hi', 'dir', 'steps', 'sound', 'anyoct', 'phones', 'gate', 'vol']) $(id).addEventListener('change', () => {
+  S.lo = +$('lo').value; S.hi = +$('hi').value; S.dir = $('dir').value; S.steps = $('steps').value; S.sound = $('sound').value;
   S.anyOct = $('anyoct').checked; S.phones = $('phones').checked; S.gate = +$('gate').value; S.vol = +$('vol').value; SC.setVolume(S.vol);
-  phonesHint(); save();
+  phonesHint(); stepsHint(); save();
 });
 
 // ---------- Sounds ----------
@@ -309,7 +317,7 @@ function playRef(midi) {
     const h = SC.note(S.sound.slice(5), midi, { dur: len - 0.25 });
     ref = { real: h };
     refEnd = performance.now() + (S.phones ? 0 : len * 1000 + 150);
-    traceMarks.push({ t: performance.now(), label: noteName(midi), play: S.phones ? 0 : len * 1000 + 150 });
+    traceMarks.push({ t: performance.now(), label: nameIn(midi, sess && sess.rec), play: S.phones ? 0 : len * 1000 + 150 });
     return;
   }
   const { buf, rate } = getSound(midi);
@@ -321,7 +329,7 @@ function playRef(midi) {
   src.start(t); src.stop(t + len + 0.05);
   ref = { src, g };
   refEnd = performance.now() + (S.phones ? 0 : len * 1000 + 150);
-  traceMarks.push({ t: performance.now(), label: noteName(midi), play: S.phones ? 0 : len * 1000 + 150 });
+  traceMarks.push({ t: performance.now(), label: nameIn(midi, sess && sess.rec), play: S.phones ? 0 : len * 1000 + 150 });
 }
 function stopRef() {
   if (!ref) return;
@@ -588,9 +596,19 @@ function drawTrace(now) {
 
 // ---------- Session ----------
 let sess = null;   // { rec (the stored session), order: [midi], i, cur (current note record) }
+const stepsLabel = r => r.steps && r.steps !== 'chromatic' ? `${scaleName(r.steps, r.lo)}, ${nameIn(r.lo, r)}–${nameIn(r.hi, r)}` : `${noteName(r.lo)}–${noteName(r.hi)}`;
+// Steps: every semitone, or a major / natural minor scale built on the lower note.
+const SCALES = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10] };
+const DEGREES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th'];
+function scaleName(steps, tonic) { return `${SC.pcName(tonic, spellKey(steps, tonic))} ${steps} scale`; }
+function spellKey(steps, tonic) { return steps === 'minor' ? (tonic + 3) % 12 : tonic % 12; }   // minor keys spell like their relative major
+// Names spelled for the session's key (E♭ in C minor, not D♯); every-semitone sessions keep the plain names.
+const nameIn = (m, r) => r && r.steps && r.steps !== 'chromatic' ? SC.noteName(m, spellKey(r.steps, r.lo)) : noteName(m);
+const degreeOf = (m, r) => { const i = SCALES[r.steps].indexOf(((m - r.lo) % 12 + 12) % 12); return i === 0 ? (m === r.lo ? 'home note' : 'home note, an octave up') : DEGREES[i]; };
 function sessionOrder() {
   const lo = Math.min(S.lo, S.hi), hi = Math.max(S.lo, S.hi), o = [];
-  for (let m = lo; m <= hi; m++) o.push(m);
+  const sc = SCALES[S.steps];
+  for (let m = lo; m <= hi; m++) if (!sc || sc.includes((m - lo) % 12)) o.push(m);
   return S.dir === 'down' ? o.reverse() : o;
 }
 let wake = null;
@@ -601,7 +619,7 @@ async function startSession() {
   const loading = /^real-/.test(S.sound) ? SC.prepare(S.sound.slice(5), order) : Promise.resolve(true);
   if (isWebKit && !(await settleMic())) return;
   if (!(await loading)) $('msg').textContent = 'Couldn\'t load the real recordings (offline?), so the built-in tone will play.';
-  const rec = { id: Date.now().toString(36), start: new Date().toISOString(), sound: S.sound, dir: S.dir, anyOct: S.anyOct, phones: S.phones, lo: Math.min(S.lo, S.hi), hi: Math.max(S.lo, S.hi), notes: [], done: false };
+  const rec = { id: Date.now().toString(36), start: new Date().toISOString(), sound: S.sound, dir: S.dir, steps: S.steps, anyOct: S.anyOct, phones: S.phones, lo: Math.min(S.lo, S.hi), hi: Math.max(S.lo, S.hi), notes: [], done: false };
   store.sessions.push(rec); save();
   sess = { rec, order, i: -1, cur: null };
   $('setup').querySelectorAll('select,input,#startBtn').forEach(e => e.disabled = true);
@@ -618,7 +636,7 @@ function nextNote() {
   sess.rec.notes.push(sess.cur);
   save();
   hist3.length = 0;
-  $('target').textContent = noteName(m);
+  $('target').textContent = nameIn(m, sess.rec);
   $('noteStat').textContent = '';
   const last = sess.i + 1 >= sess.order.length;
   $('nextBtn').innerHTML = (last ? 'Finish ✓' : `Next note ${S.dir === 'down' ? '↓' : '↑'}`) + '<kbd>Space</kbd>';
@@ -635,11 +653,14 @@ function replay() {
 }
 function renderStrip() {
   if (!sess) { $('strip').innerHTML = ''; return; }
-  $('progress').textContent = `Note ${sess.i + 1} of ${sess.order.length} · ${noteName(sess.order[0])} → ${noteName(sess.order[sess.order.length - 1])}`;
+  const r = sess.rec, scale = r.steps && r.steps !== 'chromatic';
+  $('progress').textContent = scale
+    ? `${scaleName(r.steps, r.lo)} · note ${sess.i + 1} of ${sess.order.length} · the ${degreeOf(sess.order[sess.i], r)}`
+    : `Note ${sess.i + 1} of ${sess.order.length} · ${noteName(sess.order[0])} → ${noteName(sess.order[sess.order.length - 1])}`;
   $('strip').innerHTML = sess.order.map((m, i) => {
     let cls = i === sess.i ? 'cur' : '';
     if (i < sess.i) { const st = noteStats(sess.rec.notes[i].f); cls = st ? (st.on >= 75 ? 'g' : st.on >= 45 ? 'w' : 'b') : ''; }
-    return `<span class="${cls}">${noteName(m)}</span>`;
+    return `<span class="${cls}">${nameIn(m, r)}</span>`;
   }).join('');
 }
 function finishSession() {
@@ -671,7 +692,7 @@ function renderSummary(rec) {
   const ins = sessionInsights(st, prev);
   const finds = st.notes.map(n => n.st.find).filter(x => x != null);
   el.innerHTML = `
-    <h2>Session · ${fullDate(rec.start)} · ${noteName(rec.lo)}–${noteName(rec.hi)} ${rec.dir === 'down' ? '↓' : '↑'}${st.mode ? ' · ' + MODES[st.mode] : ''}</h2>
+    <h2>Session · ${fullDate(rec.start)} · ${stepsLabel(rec)} ${rec.dir === 'down' ? '↓' : '↑'}${st.mode ? ' · ' + MODES[st.mode] : ''}</h2>
     <div class="tiles">
       <div class="tile"><b>${st.on}%</b><span>on pitch (within 25¢)</span></div>
       <div class="tile"><b>${st.spot}%</b><span>spot on (within 10¢)</span></div>
@@ -848,7 +869,7 @@ function renderHistory() {
   renderNoteLean(rows);
 
   $('sessList').innerHTML = `<div style="overflow-x:auto"><table class="sl"><tr><th>When · mode · range</th><th>On pitch</th><th>Spot on</th><th>Found in</th><th>Lean</th><th></th></tr>${
-    [...rows].reverse().map(({ s, st }) => `<tr><td><a href="#" data-open="${s.id}">${ddmm(s.start)} ${fullDate(s.start).slice(-5)}</a><br><span style="font-size:11.5px;color:var(--mute)">${st.mode ? MODES[st.mode] : 'Not recorded'} · ${noteName(s.lo)}–${noteName(s.hi)}${s.dir === 'down' ? '↓' : '↑'}</span>${s.note ? `<br><span style="font-size:12.5px">📝 ${esc(s.note)}</span>` : ''}</td><td>${st.on}%</td><td>${st.spot}%</td><td>${(f => f.length ? median(f).toFixed(1) + 's' : '–')(st.notes.map(n => n.st.find).filter(x => x != null))}</td><td>${st.lean == null ? '–' : sgn(st.lean) + '¢'}</td><td class="x"><button data-del="${s.id}" title="Delete this session">✕</button></td></tr>`).join('')
+    [...rows].reverse().map(({ s, st }) => `<tr><td><a href="#" data-open="${s.id}">${ddmm(s.start)} ${fullDate(s.start).slice(-5)}</a><br><span style="font-size:11.5px;color:var(--mute)">${st.mode ? MODES[st.mode] : 'Not recorded'} · ${stepsLabel(s)}${s.dir === 'down' ? '↓' : '↑'}</span>${s.note ? `<br><span style="font-size:12.5px">📝 ${esc(s.note)}</span>` : ''}</td><td>${st.on}%</td><td>${st.spot}%</td><td>${(f => f.length ? median(f).toFixed(1) + 's' : '–')(st.notes.map(n => n.st.find).filter(x => x != null))}</td><td>${st.lean == null ? '–' : sgn(st.lean) + '¢'}</td><td class="x"><button data-del="${s.id}" title="Delete this session">✕</button></td></tr>`).join('')
   }</table></div>`;
 }
 // Lean by note for a chosen date range, e.g. everything since a change in technique.
