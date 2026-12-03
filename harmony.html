@@ -18,7 +18,7 @@
   <div class="topline" id="topline"></div>
   <p class="ma-brand"><svg viewBox="-12 -12 779 339" aria-hidden="true"><polyline points="0,158 85,158 159,315 159,0 292,315 425,0 425,315 559,0 693,315 533,158 755,158" fill="none" stroke="currentColor" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/></svg>Matthew Annable</p>
   <h1>Singing Harmony</h1>
-  <p class="sub">A melody note rings out and you sing a harmony against it: a 3rd above, a 3rd below, and so on. Everything stays in one key, so the harmonies are the ones you'd really sing.</p>
+  <p class="sub">You hear the chord the harmony comes from, then the melody note, then the harmony note. The melody keeps ringing and you sing the harmony against it: a 3rd above, a 3rd below, and so on. Everything stays in one key, so the harmonies are the ones you'd really sing.</p>
   <nav class="tabs"><button data-tab="practise" class="on">Practise</button><button data-tab="history">History</button></nav>
 
   <section id="practise">
@@ -46,7 +46,7 @@
       <div class="row">
         <label><input type="checkbox" id="showName"> Show the note to sing</label>
         <label><input type="checkbox" id="anyoct"> Any octave counts</label>
-        <label data-lab hidden><input type="checkbox" id="keyEach"> Key chord before every one</label>
+        <label><input type="checkbox" id="hearTgt"> Play the harmony note too</label>
       </div>
       <div class="row">
         <label><input type="checkbox" id="phones"> I'm wearing headphones</label>
@@ -89,7 +89,7 @@ $('key').add(new Option('A different key each time', 'rand'));
 
 const T = SC.trainer({
   key: 'singing-harmony-v1',
-  defaults: { keyPc: 0, scale: 'major', sound: 'piano+pad', lo: 48, hi: 64, types: ['3a', '3b'], keyEach: false, anyOct: true, count: 12 },
+  defaults: { keyPc: 0, scale: 'major', sound: 'piano+pad', lo: 48, hi: 64, types: ['3a', '3b'], hearTgt: true, anyOct: true, count: 12 },
   groupWord: 'harmony',
   groupOrder: TYPES.map(t => t.id),
   groupName: g => TYPE[g] ? TYPE[g].name : g,
@@ -101,11 +101,11 @@ const T = SC.trainer({
     S.sound = $('sound').value;
     S.lo = Math.min(+$('lo').value, +$('hi').value); S.hi = Math.max(+$('lo').value, +$('hi').value);
     S.types = [...$('types').querySelectorAll('input:checked')].map(i => i.value);
-    S.keyEach = SC.lab && $('keyEach').checked;
+    S.hearTgt = $('hearTgt').checked;
   },
   phonesHint: S => S.phones
-    ? 'Headphones: the melody note keeps ringing while you sing over it. This is the way to practise harmony.'
-    : 'Speakers: the melody note keeps ringing quietly, and the app ignores anything it hears at the melody\'s pitch so the speaker doesn\'t count as you. Headphones work better.',
+    ? 'Headphones: the chord and the melody note keep ringing while you sing over them. This is the way to practise harmony.'
+    : 'Speakers: the chord fades out and the melody note keeps ringing quietly; the app ignores anything it hears at the melody\'s pitch so the speaker doesn\'t count as you. Headphones work better.',
   emptyMsg: 'Nothing fits. Tick at least one harmony and give yourself a range of an octave or more.',
   describe: r => {
     const s = r.settings, k = r.items[0] ? r.items[0].keyPc : s.keyPc;
@@ -143,6 +143,10 @@ const T = SC.trainer({
       if (k < 0) k = 0;
       const c = left[id].splice(k, 1)[0];
       last = c.mel;
+      // the chord in the key that holds both notes (a 3rd fits two chords: pick either, never the diminished one)
+      const pcs = [c.mel, c.tgt].map(m => ((m % 12) + 12) % 12);
+      const fits = SC.diatonic(keyPc, S.scale).filter(ch => ch.q !== 'dim' && pcs.every(pc => SC.QUALITIES[ch.q].iv.some(i => (ch.pc + i) % 12 === pc)));
+      const chord = fits.length ? fits[Math.floor(Math.random() * fits.length)] : SC.diatonic(keyPc, S.scale)[0];
       // name the exact interval for this note, e.g. "Sing up a major 3rd"
       const iv = intervalName(c.semis), up = TYPE[id].steps > 0;
       const ivShort = iv.replace(/^major /, 'M').replace(/^minor /, 'm').replace(/^perfect /, 'P').replace(/(\d)(st|nd|rd|th)$/, '$1');
@@ -152,7 +156,7 @@ const T = SC.trainer({
         refLabel: 'Melody', ref: noteName(c.mel, keyPc), refSub: `the ${degree} of ${SC.pcName(keyPc, keyPc)}${S.scale === 'minor' ? ' minor' : ''}`,
         ask: `Sing ${up ? 'up' : 'down'} a ${iv}`, short: ivShort + (up ? '↑' : '↓'),
         title: noteName(c.mel, keyPc),
-        data: { mel: c.mel, semis: c.semis },
+        data: { mel: c.mel, semis: c.semis, chord: { pc: chord.pc, q: chord.q, degree: chord.degree } },
       });
     }
     return out;
@@ -160,21 +164,27 @@ const T = SC.trainer({
   sounds(S, prompts) {
     const inst = S.sound === 'pad' ? 'piano' : S.sound.replace('+pad', '');
     const k = prompts[0].keyPc, tonic = SC.diatonic(k, S.scale)[0];
-    return [{ kind: inst, midis: [...prompts.map(p => p.data.mel), ...SC.guitarVoicing(tonic.pc, tonic.q), ...SC.pianoVoicing(tonic.pc, tonic.q)] }];
+    const chords = [tonic, ...prompts.map(p => p.data.chord)];
+    return [{ kind: inst, midis: [...prompts.map(p => p.data.mel), ...prompts.map(p => p.target), ...chords.flatMap(c => chordVoicing(inst, c))] }];
   },
   // the key chord, then a moment's quiet
   async intro(S, prompts) { await keyChord(S, prompts[0].keyPc); },
+  // the harmony's chord, then the melody note, then (if ticked) the harmony note,
+  // then the melody keeps ringing while you sing. With headphones the chord rings on softly too.
   play(p, S) {
-    const run = async () => {
-      if (S.keyEach) {
-        await keyChord(S, p.keyPc, 1300);
-        $('refLbl').textContent = 'Melody'; $('refNote').textContent = p.ref; $('refTxt').textContent = p.refSub;
-      }
-      return SC.ring(S.sound, p.data.mel, { gain: S.phones ? 1 : 0.55 });
-    };
-    let h = null, stopped = false;
-    run().then(x => { if (stopped) x.stop(); else h = x; });
-    return { stop() { stopped = true; if (h) h.stop(); }, gateMs: S.keyEach ? 1300 : 0 };
+    const CH = 1500, NOTE = 900, gate = CH + NOTE + (S.hearTgt ? NOTE : 0);
+    const kind = S.sound === 'pad' ? 'piano' : S.sound.replace('+pad', ''), c = p.data.chord;
+    const v = chordVoicing(kind, c), gain = S.phones ? 1 : 0.55;
+    const show = (lbl, note, txt) => { $('refLbl').textContent = lbl; $('refNote').textContent = note; $('refTxt').textContent = txt; };
+    const parts = [], timers = [];
+    let stopped = false;
+    const at = (ms, fn) => timers.push(setTimeout(() => { if (!stopped) fn(); }, ms));
+    show('Chord', SC.chordName(c.pc, c.q, p.keyPc), `${SC.ROMAN(c.degree, c.q)} in ${SC.pcName(p.keyPc, p.keyPc)}${S.scale === 'minor' ? ' minor' : ''}`);
+    parts.push(S.phones ? SC.ring(kind, v, { gain: 0.5 }) : SC.strum(kind, v, { gain: 0.9, dur: (gate - 200) / 1000 }));
+    at(CH, () => { show('Melody', p.ref, p.refSub); parts.push(SC.note(kind, p.data.mel, { gain, dur: NOTE / 1000 - 0.1 })); });
+    if (S.hearTgt) at(CH + NOTE, () => { show('Harmony', noteName(p.target, p.keyPc), 'the note you\'re going for'); parts.push(SC.note(kind, p.target, { gain, dur: NOTE / 1000 - 0.1 })); });
+    at(gate, () => { show('Melody', p.ref, p.refSub); parts.push(SC.ring(S.sound, p.data.mel, { gain })); });
+    return { stop() { stopped = true; timers.forEach(clearTimeout); parts.forEach(x => x.stop()); }, gateMs: gate };
   },
   // speakers: a reading at the melody's pitch (any octave) is the speaker, not you
   ignore(p, m, S) {
@@ -190,10 +200,12 @@ const T = SC.trainer({
 });
 const S = T.S;
 
+function chordVoicing(kind, c) { return kind === 'guitar' ? SC.guitarVoicing(c.pc, c.q) : SC.pianoVoicing(c.pc, c.q); }
+
 function keyChord(S, keyPc, ms = 1800) {
   const tonic = SC.diatonic(keyPc, S.scale)[0], inst = S.sound.replace('+pad', '');
   const kind = inst === 'pad' ? 'piano' : inst;
-  const v = kind === 'guitar' ? SC.guitarVoicing(tonic.pc, tonic.q) : SC.pianoVoicing(tonic.pc, tonic.q);
+  const v = chordVoicing(kind, tonic);
   $('refLbl').textContent = 'Key'; $('refNote').textContent = SC.chordName(tonic.pc, tonic.q, keyPc); $('refTxt').textContent = 'the home chord';
   SC.strum(kind, v, { gain: 0.9, dur: ms / 1000 - 0.2 });
   return new Promise(r => setTimeout(r, ms + 300));
@@ -201,7 +213,7 @@ function keyChord(S, keyPc, ms = 1800) {
 
 // setup controls from saved settings
 SC.rangeSelects($('lo'), $('hi'), S.lo, S.hi);
-$('key').value = S.keyPc; $('scale').value = S.scale; $('sound').value = S.sound; $('keyEach').checked = S.keyEach;
+$('key').value = S.keyPc; $('scale').value = S.scale; $('sound').value = S.sound; $('hearTgt').checked = S.hearTgt !== false;
 $('types').querySelectorAll('input').forEach(i => { i.checked = S.types.includes(i.value); });
 SC.header();
 </script>
